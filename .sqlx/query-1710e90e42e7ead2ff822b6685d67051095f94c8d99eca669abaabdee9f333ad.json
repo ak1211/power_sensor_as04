@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO communication (started_at, finished_at, status) VALUES (?1, ?2, ?3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "1710e90e42e7ead2ff822b6685d67051095f94c8d99eca669abaabdee9f333ad"
+}
