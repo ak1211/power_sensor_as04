@@ -1,9 +1,12 @@
-name: Build Windows EXE
+name: Build and Release Windows EXE
 
 on:
   push:
-    branches: [ "main" ]
-  workflow_dispatch:
+    tags:
+      - 'v*' # v1.0.0 などのタグがプッシュされたら実行
+
+permissions:
+  contents: write # リリース作成とファイル添付に必須
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,7 +15,7 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -23,8 +26,9 @@ jobs:
       - name: Build release exe
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Upload exe artifact
-        uses: actions/upload-artifact@v4
+      - name: Create Release and Upload EXE
+        uses: softprops/action-gh-release@v2
         with:
-          name: app-windows-x64
-          path: target/x86_64-pc-windows-msvc/release/*.exe
+          generate_release_notes: true
+          files: |
+            dist/app.exe
