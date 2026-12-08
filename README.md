@@ -12,6 +12,6 @@ Applied 20261108013036/migrate create communication table (2.483ms)
 Applied 20261108013230/migrate create message table (2.4778ms)  
                                                               
 ## 実行
-\> cargo run --bin daq -- --port COM3
+\> cargo run -- --port COM3
 
 変化するがよくわからないデーターが得られる。
