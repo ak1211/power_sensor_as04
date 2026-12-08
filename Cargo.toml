@@ -1,7 +1,11 @@
 [package]
 name = "power_sensor_as04"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
+
+[[bin]]
+name = "daq"
+path = "src/main.rs"
 
 [dependencies]
 bstr = "1.13.1"
