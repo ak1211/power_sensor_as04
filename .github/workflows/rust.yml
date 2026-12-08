@@ -27,7 +27,7 @@ jobs:
         run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Create Release and Upload EXE
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
