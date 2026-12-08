@@ -61,7 +61,7 @@ async fn measureing(port_name: &str, sqlite3_db_file: &str, interval: u8) -> Res
 }
 
 #[derive(Parser)]
-#[command(version, about, disable_help_flag = true)]
+#[command(name = "daq", version, about, disable_help_flag = true)]
 struct Args {
     /// Print help
     #[arg(short, long)]
