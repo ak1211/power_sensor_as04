@@ -3,7 +3,7 @@ name: Build and Release Windows EXE
 on:
   push:
     tags:
-      - 'v*' # v1.0.0 などのタグがプッシュされたら実行
+      - 'v*.*.*' # v1.0.0 などのタグがプッシュされたら実行
 
 permissions:
   contents: write # リリース作成とファイル添付に必須
@@ -31,4 +31,4 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/app.exe
+            target/release/*.exe
