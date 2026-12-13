@@ -15,9 +15,11 @@ use tokio::{
 };
 
 // 結果を受け取るチャネル
-pub type Responder = oneshot::Sender<DataPoint<BString>>;
+pub type TxDataResponder = oneshot::Sender<DataPoint<BString>>;
 
-pub type SerialPortChannel = (Sender<(BString, Responder)>, Receiver<DataPoint<BString>>);
+pub type SerialPortTxD = Sender<(BString, TxDataResponder)>;
+pub type SerialPortRxD = Receiver<DataPoint<BString>>;
+pub type SerialPortChannel = (SerialPortTxD, SerialPortRxD);
 
 /// シリアルポート送信/受信チャネル
 pub fn open_channel(port_name: &str) -> Result<SerialPortChannel> {
@@ -26,7 +28,7 @@ pub fn open_channel(port_name: &str) -> Result<SerialPortChannel> {
 
     // センサーへ送信するチャネル
     let tx_channel = {
-        let (sender, mut receiver) = mpsc::channel::<(BString, Responder)>(10);
+        let (sender, mut receiver) = mpsc::channel::<(BString, TxDataResponder)>(10);
         // センサーに送信するスレッド
         task::spawn(async move {
             while let Some((message, responder)) = receiver.recv().await {

@@ -2,56 +2,60 @@
 // Data Acquisition
 //
 use bstr::ByteSlice;
-use chrono::Utc;
 use chrono_tz::Asia;
 use clap::{CommandFactory, Parser};
 use clap_help::Printer;
-use cron::Schedule;
-use power_sensor_as04::{Result, table::Status, *};
+use power_sensor_as04::{
+    Result,
+    serialport_channel::{self, SerialPortRxD, SerialPortTxD},
+    table,
+    table::Status,
+};
 use sqlx::{self, sqlite::SqlitePool};
-use std::{str::FromStr, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::{self, sync::oneshot, task};
+use tokio_cron_scheduler::{Job, JobScheduler};
+use tracing::{error, warn};
 use tracing_subscriber::FmtSubscriber;
 
 /// 実行
-async fn measureing(
-    pool: SqlitePool,
-    (tx_channel, mut rx_channel): SerialPortChannel,
-    interval: u8,
+async fn measure(
+    pool: &SqlitePool,
+    tx_channel: &SerialPortTxD,
+    rx_channel: &mut SerialPortRxD,
+    timeout: Duration,
 ) -> Result<()> {
-    let schedule = Schedule::from_str(&format!("*/{} * * * * * *", interval)).unwrap();
+    // 送信前に受信チャネルを空にする
+    while let Ok(ignore_data_point) = rx_channel.try_recv() {
+        // ここで受信したメッセージは無視する
+        warn!(target:"RX", "{:?} is IGNORED", ignore_data_point.1);
+    }
 
-    // メインスレッド
-    for next in schedule.upcoming(Asia::Tokyo) {
-        // 次回実行予定時刻まで待つ
-        let duration = (next.to_utc() - Utc::now()).to_std().unwrap();
-        tokio::time::sleep(duration).await;
-        // 送信前に受信チャネルを空にする
-        while let Ok(ignore_data_point) = rx_channel.try_recv() {
-            // ここで受信したメッセージは無視する
-            tracing::warn!(target:"RX", "{:?} is IGNORED", ignore_data_point.1);
+    // 送信メッセージ
+    let command = b"\x0501000F1\x03\r".as_bstr().to_owned();
+
+    // 送信記録を受け取るチャネル
+    let (resp_tx, resp_rx) = oneshot::channel();
+
+    // 「問い合わせ」送信
+    if tx_channel.send((command, resp_tx)).await.is_err() {
+        return Ok(()); // チャネルが閉じられている
+    }
+
+    // 実際に送信された結果を待つ
+    let sent_data_point = task::block_in_place(move || resp_rx.blocking_recv().unwrap());
+
+    // 受信
+    tokio::select! {
+        Some(received_data_point) = rx_channel.recv() => {
+            // 「成功」通信記録をデータベースに挿入する
+            table::commit_communication(&pool, sent_data_point, Some(received_data_point), Status::Success).await?;
         }
-        // 送信メッセージ
-        let command = b"\x0501000F1\x03\r".as_bstr().to_owned();
-        // 送信記録を受け取るチャネル
-        let (resp_tx, resp_rx) = oneshot::channel();
-        // 「問い合わせ」送信
-        if tx_channel.send((command, resp_tx)).await.is_err() {
-            return Ok(()); // チャネルが閉じられている
-        }
-        // 実際に送信された結果を待つ
-        let sent_data_point = task::block_in_place(move || resp_rx.blocking_recv().unwrap());
-        // 受信
-        tokio::select! {
-            Some(received_data_point) = rx_channel.recv() => {
-                // 「成功」通信記録をデータベースに挿入する
-                commit_communication(&pool, sent_data_point, Some(received_data_point), Status::Success).await?;
-            }
-            _ = tokio::time::sleep(Duration::from_millis(1000 * interval as u64 - 100)) => {
-                // 「タイムアウト」通信記録をデータベースに挿入する
-                commit_communication(&pool, sent_data_point, None, Status::Timeout).await?;
-                tracing::error!("TIMEOUT");
-            }
+
+        _ = tokio::time::sleep(timeout) => {
+            // 「タイムアウト」通信記録をデータベースに挿入する
+            table::commit_communication(&pool, sent_data_point, None, Status::Timeout).await?;
+            error!("TIMEOUT");
         }
     }
 
@@ -76,6 +80,10 @@ struct Args {
     /// send message interval (every seconds)
     #[arg(short, long, default_value_t = 5)]
     interval: u8,
+
+    /// timeout seconds
+    #[arg(short, long, default_value_t = 2)]
+    timeout: u8,
 }
 
 fn print_help() -> () {
@@ -118,9 +126,43 @@ async fn main() -> Result<()> {
     } else if let Some(port_name) = args.port {
         // データーベースを開く
         let pool = SqlitePool::connect(&format!("sqlite://{}", args.db_file_name)).await?;
-        let channel = open_channel(&port_name)?;
 
-        measureing(pool, channel, args.interval).await?;
+        let (tx_channel, rx_channel) = {
+            let (tx, rx) = serialport_channel::open_channel(&port_name)?;
+            (tx, Arc::new(tokio::sync::Mutex::new(rx)))
+        };
+
+        let sched = JobScheduler::new().await?;
+
+        sched
+            .add(Job::new_async_tz(
+                &format!("*/{} * * * * *", args.interval),
+                Asia::Tokyo,
+                move |_uuid, _lock| {
+                    let pool = pool.clone();
+                    let tx_channel = tx_channel.clone();
+                    let rx_channel = rx_channel.clone();
+                    Box::pin(async move {
+                        let tx_channel = tx_channel.clone();
+                        let mut rx_channel = rx_channel.lock().await;
+                        if let Err(e) = measure(
+                            &pool,
+                            &tx_channel,
+                            &mut rx_channel,
+                            Duration::from_secs(args.timeout as u64),
+                        )
+                        .await
+                        {
+                            error!("measure failed: {e:?}");
+                        }
+                    })
+                },
+            )?)
+            .await?;
+
+        sched.start().await?;
+
+        tokio::signal::ctrl_c().await?;
     } else {
         print_help();
     }
