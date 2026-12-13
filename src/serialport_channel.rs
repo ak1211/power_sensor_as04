@@ -17,10 +17,10 @@ use tokio::{
 // 結果を受け取るチャネル
 pub type Responder = oneshot::Sender<DataPoint<BString>>;
 
+pub type SerialPortChannel = (Sender<(BString, Responder)>, Receiver<DataPoint<BString>>);
+
 /// シリアルポート送信/受信チャネル
-pub fn open_channel(
-    port_name: &str,
-) -> Result<(Sender<(BString, Responder)>, Receiver<DataPoint<BString>>)> {
+pub fn open_channel(port_name: &str) -> Result<SerialPortChannel> {
     // シリアルポートを開く
     let (mut reader, mut writer) = open_serialport(port_name)?;
 

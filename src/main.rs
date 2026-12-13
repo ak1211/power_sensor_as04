@@ -14,14 +14,12 @@ use tokio::{self, sync::oneshot, task};
 use tracing_subscriber::FmtSubscriber;
 
 /// 実行
-async fn measureing(port_name: &str, sqlite3_db_file: &str, interval: u8) -> Result<()> {
+async fn measureing(
+    pool: SqlitePool,
+    (tx_channel, mut rx_channel): SerialPortChannel,
+    interval: u8,
+) -> Result<()> {
     let schedule = Schedule::from_str(&format!("*/{} * * * * * *", interval)).unwrap();
-
-    // シリアルポート送信/受信チャネルを開く
-    let (tx_channel, mut rx_channel) = open_channel(port_name)?;
-
-    // データーベースを開く
-    let pool = SqlitePool::connect(sqlite3_db_file).await?;
 
     // メインスレッド
     for next in schedule.upcoming(Asia::Tokyo) {
@@ -109,7 +107,6 @@ fn print_help() -> () {
 async fn main() -> Result<()> {
     let subscriber = FmtSubscriber::builder()
         .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
-        .with_max_level(tracing::Level::INFO)
         .finish();
 
     tracing::subscriber::set_global_default(subscriber).unwrap();
@@ -119,7 +116,11 @@ async fn main() -> Result<()> {
     if args.help {
         print_help();
     } else if let Some(port_name) = args.port {
-        measureing(port_name.as_str(), &args.db_file_name, args.interval).await?;
+        // データーベースを開く
+        let pool = SqlitePool::connect(&format!("sqlite://{}", args.db_file_name)).await?;
+        let channel = open_channel(&port_name)?;
+
+        measureing(pool, channel, args.interval).await?;
     } else {
         print_help();
     }
