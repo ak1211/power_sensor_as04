@@ -4,18 +4,14 @@
 use crate::*;
 use bstr::{BString, ByteSlice};
 use chrono::Local;
+use crossbeam::{self, channel::Receiver, channel::Sender};
 use serialport::{DataBits, Parity, SerialPort, StopBits};
 use std::io::{self, BufRead, BufReader};
 use std::time::Duration;
-use tokio::{
-    self,
-    sync::mpsc::{self, Receiver, Sender},
-    sync::oneshot,
-    task,
-};
+use tokio::{self, task};
 
 // 結果を受け取るチャネル
-pub type TxDataResponder = oneshot::Sender<DataPoint<BString>>;
+pub type TxDataResponder = Sender<DataPoint<BString>>;
 
 pub type SerialPortTxD = Sender<(BString, TxDataResponder)>;
 pub type SerialPortRxD = Receiver<DataPoint<BString>>;
@@ -28,11 +24,11 @@ pub fn open_channel(port_name: &str) -> Result<SerialPortChannel> {
 
     // センサーへ送信するチャネル
     let tx_channel = {
-        let (sender, mut receiver) = mpsc::channel::<(BString, TxDataResponder)>(10);
+        let (sender, receiver) = crossbeam::channel::bounded::<(BString, TxDataResponder)>(1);
         // センサーに送信するスレッド
         task::spawn(async move {
-            while let Some((message, responder)) = receiver.recv().await {
-                tracing::info!(target:"TX", "{:?}", message);
+            while let Ok((message, responder)) = receiver.recv() {
+                tracing::info!(target:"TX", "{message:?}");
                 writer.write_all(message.as_bstr())?;
                 // 送信記録を返却する
                 let data_point = (Local::now(), message);
@@ -45,7 +41,7 @@ pub fn open_channel(port_name: &str) -> Result<SerialPortChannel> {
 
     // センサーからの受信チャネル
     let rx_channel = {
-        let (sender, receiver) = mpsc::channel(10);
+        let (sender, receiver) = crossbeam::channel::bounded(10);
         // センサーから受信するスレッド
         task::spawn(async move {
             let mut buf = Vec::with_capacity(100);
@@ -53,9 +49,10 @@ pub fn open_channel(port_name: &str) -> Result<SerialPortChannel> {
                 buf.clear();
                 match reader.read_until(b'\r', &mut buf) {
                     Ok(n) => {
-                        let dp: DataPoint<BString> = (Local::now(), buf[0..n].as_bstr().to_owned());
-                        tracing::info!(target:"RX", "{:?}", dp.1);
-                        if sender.send(dp).await.is_err() {
+                        let at = Local::now();
+                        let data = buf[0..n].as_bstr().to_owned();
+                        tracing::info!(target:"RX", "{data:?}");
+                        if sender.send((at, data)).is_err() {
                             break Ok(()); // チャネルが閉じられている
                         }
                     }

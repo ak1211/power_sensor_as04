@@ -1420,13 +1420,14 @@ dependencies = [
 
 [[package]]
 name = "power_sensor_as04"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bstr",
  "chrono",
  "chrono-tz",
  "clap",
  "clap-help",
+ "crossbeam",
  "serialport",
  "sqlx",
  "thiserror",
