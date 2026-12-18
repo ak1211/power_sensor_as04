@@ -1,3 +1,4 @@
+use crossbeam::channel::RecvError;
 use serialport;
 use sqlx;
 use std::io;
@@ -14,4 +15,6 @@ pub enum Error {
     SerialPort(#[from] serialport::Error),
     #[error("JobScheduler")]
     JobScheduler(#[from] JobSchedulerError),
+    #[error("RecvError")]
+    RecvError(#[from] RecvError),
 }

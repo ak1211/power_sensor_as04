@@ -1,53 +1,40 @@
 //
 // Data Acquisition
 //
-use bstr::ByteSlice;
+use bstr::BString;
 use chrono_tz::Asia;
 use clap::{CommandFactory, Parser};
 use clap_help::Printer;
-use crossbeam::{self, channel::RecvTimeoutError};
+use crossbeam::{self, channel::Receiver, channel::RecvTimeoutError};
 use power_sensor_as04::{
-    Result,
-    serialport_channel::{self, SerialPortRxD, SerialPortTxD},
-    table,
-    table::Status,
+    DataPoint, Result,
+    serialport_channel::{self, SerialPortRxD},
+    table::{self, Status},
 };
 use sqlx::{self, sqlite::SqlitePool};
 use std::time::Duration;
 use tokio;
-use tokio_cron_scheduler::{Job, JobScheduler};
+use tokio_cron_scheduler::{JobBuilder, JobScheduler};
 use tracing::{error, warn};
 use tracing_subscriber::FmtSubscriber;
 
-/// 実行
-async fn measure(
+/// 通信結果をデータベースに挿入する
+async fn receive_command_response(
     pool: &SqlitePool,
-    tx_channel: &SerialPortTxD,
-    rx_channel: &SerialPortRxD,
+    rx_serial: &SerialPortRxD,
+    command_response: &Receiver<DataPoint<BString>>,
     timeout: Duration,
 ) -> Result<()> {
-    // 送信前に受信チャネルを空にする
-    while let Ok(ignore_data_point) = rx_channel.try_recv() {
-        // ここで受信したメッセージは無視する
-        warn!(target:"RX", "{:?} is IGNORED", ignore_data_point.1);
-    }
+    // 受信チャネルを空にする
+    rx_serial.try_iter().for_each(|value| {
+        warn!(target:"RX", "{value:?} is IGNORED");
+    });
 
-    // 送信メッセージ
-    let command = b"\x0501000F1\x03\r".as_bstr().to_owned();
-
-    // 送信記録を受け取るチャネル
-    let (resp_tx, resp_rx) = crossbeam::channel::bounded(0);
-
-    // 「問い合わせ」送信
-    if tx_channel.send((command, resp_tx)).is_err() {
-        return Ok(()); // チャネルが閉じられている
-    }
-
-    // 実際に送信された結果を待つ
-    let sent_data_point = resp_rx.recv().unwrap();
+    // 実際に送信されるまで待つ
+    let sent_data_point = command_response.recv()?;
 
     // 受信
-    match rx_channel.recv_timeout(timeout) {
+    match rx_serial.recv_timeout(timeout) {
         // 「成功」通信記録をデータベースに挿入する
         Ok(received_data_point) => {
             table::commit_communication(
@@ -61,11 +48,11 @@ async fn measure(
         // 「タイムアウト」通信記録をデータベースに挿入する
         Err(RecvTimeoutError::Timeout) => {
             table::commit_communication(&pool, sent_data_point, None, Status::Timeout).await?;
-            error!("TIMEOUT");
+            error!(target:"RX", "TIMEOUT");
         }
-
+        // チャネルが閉じられている
         Err(RecvTimeoutError::Disconnected) => {
-            return Ok(()); // チャネルが閉じられている
+            return Ok(());
         }
     }
 
@@ -92,7 +79,7 @@ struct Args {
     interval: u8,
 
     /// timeout seconds
-    #[arg(short, long, default_value_t = 2)]
+    #[arg(short, long, default_value_t = 1)]
     timeout: u8,
 }
 
@@ -134,37 +121,55 @@ async fn main() -> Result<()> {
     if args.help {
         print_help();
     } else if let Some(port_name) = args.port {
+        // シリアル通信チャネル
+        let (tx_serial, rx_serial) = serialport_channel::open_channel(&port_name)?;
+
+        // 送信記録を受け取るチャネル
+        let (tx_response, rx_response) = crossbeam::channel::bounded::<DataPoint<BString>>(0);
+
         // データーベースを開く
         let pool = SqlitePool::connect(&format!("sqlite://{}", args.db_file_name)).await?;
 
-        let (tx_channel, rx_channel) = serialport_channel::open_channel(&port_name)?;
+        // 受信タスク
+        tokio::spawn(async move {
+            loop {
+                if let Err(err) = receive_command_response(
+                    &pool,
+                    &rx_serial,
+                    &rx_response,
+                    Duration::from_secs(args.timeout as u64),
+                )
+                .await
+                {
+                    error!("{err:?}");
+                    break err;
+                }
+            }
+        });
 
         let sched = JobScheduler::new().await?;
 
-        sched
-            .add(Job::new_async_tz(
-                &format!("*/{} * * * * *", args.interval),
-                Asia::Tokyo,
-                move |_uuid, _lock| {
-                    let pool = pool.clone();
-                    let tx_channel = tx_channel.clone();
-                    let rx_channel = rx_channel.clone();
-                    Box::pin(async move {
-                        if let Err(e) = measure(
-                            &pool,
-                            &tx_channel,
-                            &rx_channel,
-                            Duration::from_secs(args.timeout as u64),
-                        )
-                        .await
-                        {
-                            error!("measure failed: {e:?}");
-                        }
-                    })
-                },
-            )?)
-            .await?;
+        // 定期コマンド発行
+        let send_command_job = JobBuilder::new()
+            .with_timezone(Asia::Tokyo)
+            .with_cron_job_type()
+            .with_schedule(&format!("*/{} * * * * *", args.interval))
+            .unwrap()
+            .with_run_async(Box::new(move |_uuid, _lock| {
+                let tx_port = tx_serial.clone();
+                let tx_response = tx_response.clone();
+                Box::pin(async move {
+                    // 「問い合わせ」送信
+                    tx_port
+                        .send((BString::from(b"\x0501000F1\x03\r"), tx_response))
+                        .unwrap()
+                })
+            }))
+            .build()?;
 
+        sched.add(send_command_job).await?;
+
+        // スケジューラ―起動
         sched.start().await?;
 
         tokio::signal::ctrl_c().await?;
