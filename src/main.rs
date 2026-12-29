@@ -2,9 +2,9 @@
 // Data Acquisition
 //
 use bstr::ByteSlice;
-use chrono_tz::Asia;
 use clap::{CommandFactory, Parser};
 use clap_help::Printer;
+use clokwerk::{AsyncScheduler, Interval};
 use power_sensor_as04::{
     Result,
     serialport_channel::{self, SerialPortRxD, SerialPortTxD},
@@ -13,9 +13,8 @@ use power_sensor_as04::{
 };
 use sqlx::{self, sqlite::SqlitePool};
 use std::{sync::Arc, time::Duration};
-use tokio::{self, sync::oneshot, task};
-use tokio_cron_scheduler::{Job, JobScheduler};
-use tracing::{error, warn};
+use tokio::{self, signal, sync::oneshot, time};
+use tracing::{error, info, warn};
 use tracing_subscriber::FmtSubscriber;
 
 /// 実行
@@ -39,17 +38,25 @@ async fn measure(
 
     // 「問い合わせ」送信
     if tx_channel.send((command, resp_tx)).await.is_err() {
+        error!("送信チャネルが閉じられました");
         return Ok(()); // チャネルが閉じられている
     }
 
     // 実際に送信された結果を待つ
-    let sent_data_point = task::block_in_place(move || resp_rx.blocking_recv().unwrap());
+    let sent_data_point = time::timeout(timeout, resp_rx).await??;
 
     // 受信
     tokio::select! {
-        Some(received_data_point) = rx_channel.recv() => {
-            // 「成功」通信記録をデータベースに挿入する
-            table::commit_communication(&pool, sent_data_point, Some(received_data_point), Status::Success).await?;
+        received = rx_channel.recv() => {
+            match received {
+                Some(data_point) =>{
+                    // 「成功」通信記録をデータベースに挿入する
+                    table::commit_communication(&pool, sent_data_point, Some(data_point), Status::Success).await?;
+                }
+                None =>{
+                    panic!("受信チャネルが閉じられました");
+                }
+            }
         }
 
         _ = tokio::time::sleep(timeout) => {
@@ -78,12 +85,22 @@ struct Args {
     db_file_name: String,
 
     /// send message interval (every seconds)
-    #[arg(short, long, default_value_t = 5)]
-    interval: u8,
+    #[arg(
+        short,
+        long,
+        default_value_t = 5,
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    interval: u16,
 
     /// timeout seconds
-    #[arg(short, long, default_value_t = 2)]
-    timeout: u8,
+    #[arg(
+        short,
+        long,
+        default_value_t = 2,
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    timeout: u16,
 }
 
 fn print_help() -> () {
@@ -127,42 +144,59 @@ async fn main() -> Result<()> {
         // データーベースを開く
         let pool = SqlitePool::connect(&format!("sqlite://{}", args.db_file_name)).await?;
 
-        let (tx_channel, rx_channel) = {
+        let serial_channel = {
             let (tx, rx) = serialport_channel::open_channel(&port_name)?;
             (tx, Arc::new(tokio::sync::Mutex::new(rx)))
         };
 
-        let sched = JobScheduler::new().await?;
+        let job = move || {
+            let pool = pool.clone();
+            let serial_channel = serial_channel.clone();
+            async move {
+                let tx_channel = serial_channel.0;
+                let Ok(mut rx_channel) = serial_channel.1.try_lock() else {
+                    warn!("前回の計測が実行中のためスキップします");
+                    return;
+                };
+                if let Err(e) = measure(
+                    &pool,
+                    &tx_channel,
+                    &mut rx_channel,
+                    Duration::from_secs(args.timeout as u64),
+                )
+                .await
+                {
+                    error!("計測失敗: {e:?}");
+                }
+            }
+        };
 
-        sched
-            .add(Job::new_async_tz(
-                &format!("*/{} * * * * *", args.interval),
-                Asia::Tokyo,
-                move |_uuid, _lock| {
-                    let pool = pool.clone();
-                    let tx_channel = tx_channel.clone();
-                    let rx_channel = rx_channel.clone();
-                    Box::pin(async move {
-                        let tx_channel = tx_channel.clone();
-                        let mut rx_channel = rx_channel.lock().await;
-                        if let Err(e) = measure(
-                            &pool,
-                            &tx_channel,
-                            &mut rx_channel,
-                            Duration::from_secs(args.timeout as u64),
-                        )
-                        .await
-                        {
-                            error!("measure failed: {e:?}");
-                        }
-                    })
-                },
-            )?)
-            .await?;
+        let mut scheduler = AsyncScheduler::new();
 
-        sched.start().await?;
+        scheduler
+            .every(Interval::Seconds(args.interval.into()))
+            .run(job);
 
-        tokio::signal::ctrl_c().await?;
+        let mut shutdown = std::pin::pin!(signal::ctrl_c());
+
+        let mut interval = time::interval(Duration::from_millis(100));
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                result = &mut shutdown => {
+                    match result {
+                        Ok(())=> info!("スケジューラを停止します"),
+                        Err(e) => error!("{e:?}"),
+                    }
+                    break;
+                }
+
+                _ = interval.tick() => {
+                    scheduler.run_pending().await
+                }
+            }
+        }
     } else {
         print_help();
     }
